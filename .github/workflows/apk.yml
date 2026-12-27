@@ -1,0 +1,29 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: BooruTags
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -o BooruTags.zip
+        working-directory: .
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - run: |
+          d=app/src/main/cpp/llama.cpp
+          git init -q $d
+          git -C $d fetch -q --depth 1 https://github.com/ggml-org/llama.cpp fd36a77cf9f29abaabf0ab43dbd0667110077e15
+          git -C $d checkout -q FETCH_HEAD
+      - run: |
+          mkdir -p app/src/main/assets
+          curl -fL -o app/src/main/assets/tags.json https://huggingface.co/Smashinfries/wd-convnext-tagger-v3-onnx-mobile/resolve/main/tags.json
+      - run: gradle assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BooruTags-apk
+          path: BooruTags/app/build/outputs/apk/release/*.apk
