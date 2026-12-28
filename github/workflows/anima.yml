@@ -1,0 +1,259 @@
+name: Anima APK
+on: [workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Проект
+        run: |
+          mkdir -p app/src/main/java/com/animastyles app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          echo "org.gradle.jvmargs=-Xmx4g" >> gradle.properties
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.animastyles'
+              compileSdk 35
+              defaultConfig { applicationId 'com.animastyles'; minSdk 28; targetSdk 34; versionCode 2; versionName '2.0' }
+              buildTypes { release { signingConfig signingConfigs.debug } }
+          }
+          dependencies { implementation 'androidx.webkit:webkit:1.12.1' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Anima Styles" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/animastyles/MainActivity.java <<'EOF'
+          package com.animastyles;
+
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import android.widget.*;
+          import androidx.webkit.WebViewAssetLoader;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipInputStream;
+
+          public class MainActivity extends Activity {
+              private static final int PICK_ZIP = 1, PICK_JSON = 2, SAVE = 3;
+              private File site;
+              private WebView web;
+              private TextView status;
+              private Button choose;
+              private ValueCallback<Uri[]> fileCallback;
+              private String pendingText;
+
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  site = new File(getFilesDir(), "site");
+                  if (new File(site, "index.html").exists()) showGallery(); else showImport();
+              }
+
+              private void showImport() {
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER);
+                  box.setPadding(48, 48, 48, 48);
+                  status = new TextView(this);
+                  status.setText("Скачайте ZIP галереи и выберите его здесь.\nНужно около 1 ГБ свободного места.");
+                  status.setTextSize(18);
+                  status.setGravity(Gravity.CENTER);
+                  choose = new Button(this);
+                  choose.setText("Выбрать архив");
+                  choose.setOnClickListener(v -> startActivityForResult(open(), PICK_ZIP));
+                  box.addView(status);
+                  box.addView(choose);
+                  setContentView(box);
+              }
+
+              private Intent open() {
+                  return new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                      .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+              }
+
+              private void unpack(Uri uri) {
+                  choose.setEnabled(false);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  new Thread(() -> {
+                      try {
+                          File temp = new File(getFilesDir(), "site.tmp");
+                          delete(temp);
+                          String root = temp.getCanonicalPath() + File.separator;
+                          int count = 0;
+                          byte[] buffer = new byte[1 << 16];
+                          try (ZipInputStream zip = new ZipInputStream(
+                                  new BufferedInputStream(getContentResolver().openInputStream(uri)))) {
+                              for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
+                                  String name = e.getName();
+                                  if (!wanted(name)) name = name.substring(name.indexOf('/') + 1);
+                                  if (e.isDirectory() || !wanted(name)) continue;
+                                  File out = new File(temp, name);
+                                  if (!out.getCanonicalPath().startsWith(root)) throw new IOException("плохой путь в архиве");
+                                  out.getParentFile().mkdirs();
+                                  try (OutputStream os = new FileOutputStream(out)) {
+                                      for (int n; (n = zip.read(buffer)) > 0; ) os.write(buffer, 0, n);
+                                  }
+                                  if (++count % 250 == 0) {
+                                      int done = count;
+                                      runOnUiThread(() -> status.setText("Распаковано файлов: " + done));
+                                  }
+                              }
+                          }
+                          File js = new File(temp, "app/app.js");
+                          if (!js.exists() || !new File(temp, "index.html").exists())
+                              throw new IOException("это не архив галереи");
+                          // картинки берём из распакованной папки, а не из CDN
+                          String code = new String(read(new FileInputStream(js)), StandardCharsets.UTF_8)
+                              .replaceAll("const isOnline = [^\n]*", "const isOnline = false;");
+                          try (OutputStream os = new FileOutputStream(js)) {
+                              os.write(code.getBytes(StandardCharsets.UTF_8));
+                          }
+                          delete(site);
+                          if (!temp.renameTo(site)) throw new IOException("не удалось сохранить");
+                          runOnUiThread(this::showGallery);
+                      } catch (Exception ex) {
+                          runOnUiThread(() -> {
+                              status.setText("Ошибка: " + ex.getMessage());
+                              choose.setEnabled(true);
+                          });
+                      }
+                  }).start();
+              }
+
+              private static boolean wanted(String name) {
+                  return name.equals("index.html") || name.startsWith("app/") || name.startsWith("images/");
+              }
+
+              private static void delete(File f) {
+                  File[] children = f.listFiles();
+                  if (children != null) for (File c : children) delete(c);
+                  f.delete();
+              }
+
+              private static byte[] read(InputStream in) throws IOException {
+                  try (InputStream s = in; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                      byte[] b = new byte[1 << 16];
+                      for (int n; (n = s.read(b)) > 0; ) out.write(b, 0, n);
+                      return out.toByteArray();
+                  }
+              }
+
+              private void showGallery() {
+                  getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                      .addPathHandler("/site/", new WebViewAssetLoader.InternalStoragePathHandler(this, site))
+                      .build();
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.addJavascriptInterface(new Bridge(), "Android");
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          return loader.shouldInterceptRequest(r.getUrl());
+                      }
+                      @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          return !"appassets.androidplatform.net".equals(r.getUrl().getHost());
+                      }
+                      @Override public void onPageFinished(WebView v, String url) {
+                          try {
+                              v.evaluateJavascript(new String(read(getAssets().open("bridge.js")), StandardCharsets.UTF_8), null);
+                          } catch (IOException ignored) { }
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> callback, FileChooserParams p) {
+                          if (fileCallback != null) fileCallback.onReceiveValue(null);
+                          fileCallback = callback;
+                          startActivityForResult(open(), PICK_JSON);
+                          return true;
+                      }
+                  });
+                  setContentView(web);
+                  web.loadUrl("https://appassets.androidplatform.net/site/index.html");
+              }
+
+              private class Bridge {
+                  @JavascriptInterface public void copy(String text) {
+                      runOnUiThread(() -> getSystemService(ClipboardManager.class)
+                          .setPrimaryClip(ClipData.newPlainText("artist", text)));
+                  }
+                  @JavascriptInterface public void save(String name, String text) {
+                      runOnUiThread(() -> {
+                          pendingText = text;
+                          startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                              .addCategory(Intent.CATEGORY_OPENABLE)
+                              .setType("application/octet-stream")
+                              .putExtra(Intent.EXTRA_TITLE, name), SAVE);
+                      });
+                  }
+              }
+
+              @Override protected void onActivityResult(int request, int result, Intent data) {
+                  Uri uri = result == RESULT_OK && data != null ? data.getData() : null;
+                  if (request == PICK_ZIP && uri != null) unpack(uri);
+                  if (request == PICK_JSON && fileCallback != null) {
+                      fileCallback.onReceiveValue(uri == null ? null : new Uri[] { uri });
+                      fileCallback = null;
+                  }
+                  if (request == SAVE && uri != null && pendingText != null) {
+                      try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                          os.write(pendingText.getBytes(StandardCharsets.UTF_8));
+                          Toast.makeText(this, "Сохранено", Toast.LENGTH_SHORT).show();
+                      } catch (IOException e) {
+                          Toast.makeText(this, "Не удалось сохранить", Toast.LENGTH_LONG).show();
+                      }
+                  }
+              }
+
+              @Override public void onBackPressed() {
+                  if (web != null && web.canGoBack()) web.goBack(); else super.onBackPressed();
+              }
+          }
+          EOF
+          cat > app/src/main/assets/bridge.js <<'EOF'
+          (function () {
+            Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+              writeText: function (t) { Android.copy(t); return Promise.resolve(); }
+            } });
+            var blobs = {};
+            var create = URL.createObjectURL.bind(URL);
+            URL.createObjectURL = function (b) { var u = create(b); blobs[u] = b; return u; };
+            var click = HTMLAnchorElement.prototype.click;
+            HTMLAnchorElement.prototype.click = function () {
+              var blob = blobs[this.href], name = this.download;
+              if (name && blob) { blob.text().then(function (t) { Android.save(name, t); }); return; }
+              click.call(this);
+            };
+          })();
+          EOF
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - run: gradle assembleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnimaStyles-apk
+          path: app/build/outputs/apk/release/*.apk
